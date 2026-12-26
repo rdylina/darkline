@@ -559,3 +559,74 @@ fn warmed_page_keys_track_indirect_annots_without_touching_other_pages() {
     assert_eq!(d.page_keys(), k0);
     assert_eq!(d.content_keys(), c0);
 }
+
+#[test]
+fn styled_edit_text_and_rect_sampling_round_trip() {
+    use reader_ops::edit::{FontSpec, StandardFont, text};
+
+    let content = concat!(
+        "BT 0.1 0.2 0.7 rg /TB 18 Tf 1 0 0 1 30 340 Tm (Heading) Tj ET\n",
+        "BT 0.2 0.5 0.1 rg /HR 12 Tf 1 0 0 1 30 280 Tm (Body line) Tj ET\n",
+    );
+    let source = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 4 0 R /Resources << /Font << /TB 5 0 R /HR 6 0 R >> >> >>".into(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold /Encoding /WinAnsiEncoding >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+    ]);
+    let mut d = open(&source);
+
+    // Rect sampling finds the dominant run intersecting a selection box.
+    let runs = text::runs(&d, 0).unwrap();
+    let heading_run = runs.iter().find(|r| r.text.contains("Heading")).unwrap();
+    let rect_sample = text::sample_style_in_rect(&d, 0, heading_run.rect).unwrap().unwrap();
+    assert_eq!(rect_sample.style.font, Some(FontSpec::Standard(StandardFont::TimesBold)));
+    assert!((rect_sample.style.size - 18.0).abs() < 0.1);
+
+    // Invalid size or non-finite colour is rejected cleanly without mutating the document.
+    let body_idx = runs.iter().find(|r| r.text.contains("Body line")).unwrap().index;
+    assert!(d.apply(Op::EditText { page: 0, index: body_idx, text: "Body line".into(), font: None, size: Some(0.0), color: None }).is_err());
+    assert!(d.apply(Op::EditText { page: 0, index: body_idx, text: "Body line".into(), font: None, size: Some(-5.0), color: None }).is_err());
+    assert!(d.apply(Op::EditText { page: 0, index: body_idx, text: "Body line".into(), font: None, size: None, color: Some([f64::NAN, 0.0, 0.0]) }).is_err());
+
+    // Applying font + size with color: None preserves the target run's existing green fill colour.
+    d.apply(Op::EditText {
+        page: 0,
+        index: body_idx,
+        text: "Body line".into(),
+        font: Some(FontSpec::Standard(StandardFont::TimesBold)),
+        size: Some(18.0),
+        color: None,
+    })
+    .unwrap();
+    let styled_run = text::runs(&d, 0).unwrap().into_iter().find(|r| r.text.contains("Body line")).unwrap();
+    assert_eq!(styled_run.font, "Times-Bold");
+    assert!((styled_run.size - 18.0).abs() < 0.1);
+    assert!((styled_run.color[1] - 0.5).abs() < 0.02, "target fill colour should be preserved when color is None: {:?}", styled_run.color);
+
+    // Undo restores the original Helvetica 12 pt run.
+    d.undo().unwrap();
+    let undone = text::runs(&d, 0).unwrap();
+    assert_eq!(undone[body_idx].font, "Helvetica");
+    assert!((undone[body_idx].size - 12.0).abs() < 0.1);
+
+    // Overriding only size (font: None) keeps the run's own font even if a FreeText box overlaps it.
+    let (id, date) = annots::stamp();
+    let overlay_box = Shape::FreeText {
+        rect: undone[body_idx].rect,
+        size: 14.0,
+        align: None,
+        border_color: None,
+        fill_color: None,
+        font: Some(FontSpec::Standard(StandardFont::CourierBold)),
+        fit: false,
+    };
+    d.apply(Op::AddMarkup { page: 0, markup: Markup { shape: overlay_box, color: [0.9, 0.0, 0.0], contents: Some("Over".into()), ..Markup::default() }, id, date }).unwrap();
+    d.apply(Op::EditText { page: 0, index: body_idx, text: "Body line".into(), font: None, size: Some(15.0), color: Some([0.1, 0.2, 0.7]) }).unwrap();
+    let resized = text::runs(&d, 0).unwrap().into_iter().find(|r| r.text.contains("Body line")).unwrap();
+    assert_eq!(resized.font, "Helvetica", "overlapping FreeText must not hijack run's own font");
+    assert!((resized.size - 15.0).abs() < 0.1);
+    assert!((resized.color[2] - 0.7).abs() < 0.02);
+}

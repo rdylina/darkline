@@ -932,7 +932,7 @@ mod tests {
             assert!(markup::hover(s, x, y));
             assert_eq!(markup::cursor(s), Some(Cursor::Pointer));
             assert!(markup::pill(s, crate::chrome::kit(false)).is_some());
-            markup::press_sample_style(s, 0, pt);
+            markup::press_style_tool(s, 0, pt);
         };
 
         let heading_pt = center_of(&s, "Section Heading");
@@ -1055,5 +1055,151 @@ mod tests {
         assert!(!typing(&s) && !markup::sampling(&s));
         s.activate(0);
         assert_eq!(saved(&s).0, "Keep me");
+    }
+
+    #[test]
+    fn format_painter_copies_and_applies_styles_across_text_boxes_and_page_text() {
+        use reader_ops::edit::{TextBox as PageTextBox, text};
+        let mut s = blank();
+        let heading = PageTextBox {
+            text: "Section Heading".into(),
+            rect: [30.0, 30.0, 0.0, 0.0],
+            font: FontSpec::Standard(StandardFont::TimesBold),
+            size: 18.0,
+            color: [0.1, 0.2, 0.7],
+            ..PageTextBox::default()
+        };
+        let body = PageTextBox {
+            text: "Plain body line".into(),
+            rect: [30.0, 100.0, 0.0, 0.0],
+            font: FontSpec::Standard(StandardFont::Helvetica),
+            size: 12.0,
+            color: [0.0, 0.0, 0.0],
+            ..PageTextBox::default()
+        };
+        for item in [heading, body] {
+            crate::edit::apply(&mut s, Op::AddText { page: 0, item });
+        }
+
+        let center_of = |s: &App, needle: &str| -> [f64; 2] {
+            let doc = &s.tab().unwrap().edit.editor.as_ref().unwrap().doc;
+            let r = text::runs(doc, 0).unwrap().into_iter().find(|r| r.text.contains(needle)).unwrap().rect;
+            [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0]
+        };
+        let click_page = |s: &mut App, pt: [f64; 2]| {
+            let (x, y) = {
+                let tab = s.tab().unwrap();
+                let l = &tab.view.layout;
+                (l.lefts[0] + pt[0] as f32 * l.zoom - tab.view.scroll[0], l.tops[0] + pt[1] as f32 * l.zoom - tab.view.scroll[1])
+            };
+            assert!(markup::hover(s, x, y));
+            assert_eq!(markup::cursor(s), Some(Cursor::Pointer));
+            assert!(markup::pill(s, crate::chrome::kit(false)).is_some());
+            markup::press_style_tool(s, 0, pt);
+        };
+
+        let heading_pt = center_of(&s, "Section Heading");
+        let body_pt = center_of(&s, "Plain body line");
+
+        // 1. Copy style from heading and apply to a default Helvetica text box, then undo/redo.
+        place(&mut s, 0, [30.0, 170.0], None);
+        s.edit.tb.text.insert("Draft");
+        assert!(commit(&mut s));
+        let draft_rect_before = {
+            let doc = &s.tab().unwrap().edit.editor.as_ref().unwrap().doc;
+            annots::list(doc, 0).unwrap().last().unwrap().rect
+        };
+        let draft_pt = [(draft_rect_before[0] + draft_rect_before[2]) / 2.0, (draft_rect_before[1] + draft_rect_before[3]) / 2.0];
+        s.edit.mk.picked = None;
+        markup::command(&mut s, markup::Tool::FormatPainter);
+        assert_eq!(s.edit.mk.tool, markup::Tool::FormatPainter);
+        assert!(s.edit.mk.painter.is_none());
+        click_page(&mut s, heading_pt);
+        assert_eq!(s.edit.mk.painter.as_ref().and_then(|p| p.font.clone()), Some(FontSpec::Standard(StandardFont::TimesBold)));
+        click_page(&mut s, draft_pt);
+        let (draft_text, draft_size, draft_font) = saved(&s);
+        assert_eq!((draft_text.as_str(), draft_font), ("Draft", Some(FontSpec::Standard(StandardFont::TimesBold))));
+        assert!((draft_size - 18.0).abs() < 0.1);
+        let draft_rect_after = {
+            let doc = &s.tab().unwrap().edit.editor.as_ref().unwrap().doc;
+            annots::list(doc, 0).unwrap().last().unwrap().rect
+        };
+        assert!(draft_rect_after[2] > draft_rect_before[2], "single-line box should expand width instead of wrapping");
+        crate::edit::undo(&mut s);
+        assert_eq!(saved(&s), ("Draft".into(), 12.0, None));
+        crate::edit::redo(&mut s);
+        assert_eq!(saved(&s), ("Draft".into(), 18.0, Some(FontSpec::Standard(StandardFont::TimesBold))));
+
+        // 2. Apply loaded style onto an editable page text run and undo cleanly.
+        click_page(&mut s, body_pt);
+        {
+            let doc = &s.tab().unwrap().edit.editor.as_ref().unwrap().doc;
+            let painted = text::runs(doc, 0).unwrap().into_iter().find(|r| r.text.contains("Plain body line")).unwrap();
+            assert_eq!(painted.font, "Times-Bold");
+            assert!((painted.size - 18.0).abs() < 0.1);
+        }
+        crate::edit::undo(&mut s);
+        {
+            let doc = &s.tab().unwrap().edit.editor.as_ref().unwrap().doc;
+            let restored = text::runs(doc, 0).unwrap().into_iter().find(|r| r.text.contains("Plain body line")).unwrap();
+            assert_eq!(restored.font, "Helvetica");
+        }
+
+        // 3. Starting Format painter with a picked text box pre-loads its style immediately; Esc exits.
+        markup::set_tool(&mut s, markup::Tool::Select);
+        let picked_ref = {
+            let doc = &s.tab().unwrap().edit.editor.as_ref().unwrap().doc;
+            annots::list(doc, 0).unwrap().last().unwrap().annot
+        };
+        s.edit.mk.picked = Some((0, picked_ref));
+        markup::command(&mut s, markup::Tool::FormatPainter);
+        assert_eq!(s.edit.mk.tool, markup::Tool::FormatPainter);
+        assert_eq!(s.edit.mk.painter.as_ref().and_then(|p| p.font.clone()), Some(FontSpec::Standard(StandardFont::TimesBold)));
+        let mut tx = Tx::default();
+        let esc = rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() };
+        assert!(crate::keymap::dispatch(&mut s, &esc, &mut tx));
+        assert_eq!(s.edit.mk.tool, markup::Tool::Select);
+        assert!(s.edit.mk.painter.is_none());
+
+        // 4. Unresolvable source colour (None) keeps the target's existing colour while updating font & size.
+        markup::command(&mut s, markup::Tool::FormatPainter);
+        s.edit.mk.painter = Some(text::TextStyle {
+            font: Some(FontSpec::Standard(StandardFont::CourierBold)),
+            size: 15.0,
+            color: None,
+            bold: true,
+            italic: false,
+        });
+        assert!(markup::pill(&s, crate::chrome::kit(false)).is_some());
+        click_page(&mut s, draft_pt);
+        {
+            let doc = &s.tab().unwrap().edit.editor.as_ref().unwrap().doc;
+            let m = annots::list(doc, 0).unwrap().pop().unwrap().markup.unwrap();
+            assert!((m.color[2] - 0.7).abs() < 0.02, "unresolvable painter colour must preserve box colour: {:?}", m.color);
+            assert_eq!(saved(&s), ("Draft".into(), 15.0, Some(FontSpec::Standard(StandardFont::CourierBold))));
+        }
+
+        // 5. Hovering an unedited second tab with Format painter loaded opens its editor on demand; left clears hover.
+        let saved_bytes = s.tab().unwrap().edit.editor.as_ref().unwrap().doc.to_bytes(&reader_ops::edit::SaveOptions::default()).unwrap();
+        let mut tab_b = crate::tab::Tab::new(2, "second.pdf".into());
+        tab_b.doc = Some(reader_core::Document::from_bytes(saved_bytes, None).unwrap());
+        tab_b.view.layout = s.tab().unwrap().view.layout.clone();
+        s.tabs.push(tab_b);
+        s.activate(1);
+        assert!(s.tab().unwrap().edit.editor.is_none());
+        let (bx, by) = {
+            let tab = s.tab().unwrap();
+            let l = &tab.view.layout;
+            (l.lefts[0] + body_pt[0] as f32 * l.zoom - tab.view.scroll[0], l.tops[0] + body_pt[1] as f32 * l.zoom - tab.view.scroll[1])
+        };
+        assert!(markup::hover(&mut s, bx, by));
+        assert_eq!(markup::cursor(&s), Some(Cursor::Pointer));
+        assert!(markup::left(&mut s));
+        assert_eq!(markup::cursor(&s), Some(Cursor::Crosshair));
+        markup::set_tool(&mut s, markup::Tool::Select);
+
+        // 6. Registered in commands/Customize toolbar (not in default toolbar).
+        assert!(crate::commands::tool("format-painter").is_some());
+        assert!(!crate::tools::DEFAULT.contains(&"format-painter"));
     }
 }

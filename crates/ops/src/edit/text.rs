@@ -1694,6 +1694,18 @@ pub fn sample_style_at(d: &EditDoc, page: usize, pt: [f64; 2]) -> Result<Option<
     Ok(hit_style(&spans, pt).cloned())
 }
 
+/// Sample the dominant text style intersecting `rect` on `page` (e.g. for a text selection).
+pub fn sample_style_in_rect(d: &EditDoc, page: usize, rect: [f64; 4]) -> Result<Option<StyledSpan>> {
+    let spans = page_styles(d, page)?;
+    let overlap = |r: &[f64; 4]| {
+        let w = (r[2].min(rect[2]) - r[0].max(rect[0])).max(0.0);
+        let h = (r[3].min(rect[3]) - r[1].max(rect[1])).max(0.0);
+        w * h
+    };
+    let best = spans.iter().filter(|s| overlap(&s.rect) > 0.0).max_by(|a, b| overlap(&a.rect).total_cmp(&overlap(&b.rect)));
+    Ok(best.or_else(|| hit_style(&spans, [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0])).cloned())
+}
+
 /// A run's source details for edits that rewrite the content stream around it (tables).
 #[derive(Clone)]
 pub(crate) struct RunTrace {
@@ -2316,8 +2328,23 @@ pub fn edit(d: &mut EditDoc, page: usize, index: usize, text: &str) -> Result<Se
 /// at its size, in the face. For changing a document's typeface, an accent, or a script the run's
 /// font has no glyphs for.
 pub fn edit_in(d: &mut EditDoc, page: usize, index: usize, text: &str, face: &super::fonts::FontSpec) -> Result<Setting> {
+    edit_in_styled(d, page, index, text, Some(face), None, None)
+}
+
+/// [`edit_in`], optionally overriding the run's font, size (points) and RGB fill colour (`0..=1`).
+/// When `face` is `None`, the run's own resolved font is preserved; when `color_override` is `None`,
+/// the run's own fill colour is preserved.
+pub fn edit_in_styled(
+    d: &mut EditDoc,
+    page: usize,
+    index: usize,
+    text: &str,
+    face: Option<&super::fonts::FontSpec>,
+    size_override: Option<f64>,
+    color_override: Option<[f64; 3]>,
+) -> Result<Setting> {
     let before = d.clone();
-    match edit_in_with(d, page, index, text, face) {
+    match edit_in_with(d, page, index, text, face, size_override, color_override) {
         Ok(s) => Ok(s),
         Err(e) => {
             *d = before;
@@ -2326,27 +2353,64 @@ pub fn edit_in(d: &mut EditDoc, page: usize, index: usize, text: &str, face: &su
     }
 }
 
-fn edit_in_with(d: &mut EditDoc, page: usize, index: usize, text: &str, face: &super::fonts::FontSpec) -> Result<Setting> {
+fn edit_in_with(
+    d: &mut EditDoc,
+    page: usize,
+    index: usize,
+    text: &str,
+    face_override: Option<&super::fonts::FontSpec>,
+    size_override: Option<f64>,
+    color_override: Option<[f64; 3]>,
+) -> Result<Setting> {
+    if let Some(sz) = size_override
+        && !(sz.is_finite() && sz > 0.0)
+    {
+        return Err(invalid("font size must be a positive finite number"));
+    }
+    if let Some(c) = color_override
+        && !c.iter().all(|v| v.is_finite())
+    {
+        return Err(invalid("text colour components must be finite"));
+    }
     let run = runs(d, page)?.into_iter().find(|r| r.index == index).ok_or_else(|| invalid("there's no such text on the page"))?;
-    if !(run.size.is_finite() && run.size > 0.0) {
+    let run_style = if face_override.is_none() || color_override.is_none() {
+        let cache = FontCache::new();
+        let mut faces = HashMap::new();
+        let w = walk_runs(d, page, &cache, &mut faces)?;
+        let res = d.inherited(w.pid, b"Resources").map(|o| d.resolve(&o)).and_then(|o| o.as_dict().cloned()).unwrap_or_default();
+        w.shows.get(index).and_then(|s| span_from_show(d, &res, &w.fonts, &faces, s)).map(|sp| sp.style)
+    } else {
+        None
+    };
+    let face = match face_override {
+        Some(f) => f.clone(),
+        None => run_style.as_ref().and_then(|s| s.font.clone()).unwrap_or(super::fonts::FontSpec::Standard(super::fonts::StandardFont::Helvetica)),
+    };
+    let target_size = size_override.unwrap_or(run.size);
+    if !(target_size.is_finite() && target_size > 0.0) {
         return Err(invalid("that text has no size to set the new font at"));
     }
     // Where it starts and its baseline, and the colour it's drawn in, as the line is now.
-    let (x, baseline, color) = match preview(d, page, index, &run.text, 1.0, Search::Full) {
-        Ok(p) if !p.carets.is_empty() && !p.baselines.is_empty() => ([p.carets[0], p.baselines[0]], p.baselines[0], [p.color[0] as f64, p.color[1] as f64, p.color[2] as f64]),
+    let (x, baseline, existing_color) = match preview(d, page, index, &run.text, 1.0, Search::Full) {
+        Ok(p) if !p.carets.is_empty() && !p.baselines.is_empty() => {
+            let fallback = [p.color[0] as f64, p.color[1] as f64, p.color[2] as f64];
+            ([p.carets[0], p.baselines[0]], p.baselines[0], run_style.as_ref().and_then(|s| s.color).unwrap_or(fallback))
+        }
         _ => {
-            let ascent = super::fonts::vertical_metrics(face, run.size).0;
-            ([run.rect[0], run.rect[1] + ascent], run.rect[1] + ascent, [0.0, 0.0, 0.0])
+            let base_size = if run.size.is_finite() && run.size > 0.0 { run.size } else { target_size };
+            let ascent = super::fonts::vertical_metrics(&face, base_size).0;
+            ([run.rect[0], run.rect[1] + ascent], run.rect[1] + ascent, run_style.as_ref().and_then(|s| s.color).unwrap_or([0.0, 0.0, 0.0]))
         }
     };
+    let color = color_override.map(|c| c.map(|v| v.clamp(0.0, 1.0))).unwrap_or(existing_color);
     // The old glyphs go (its own font can't set the new text), then the new face sets it there.
     edit(d, page, index, "")?;
-    let ascent = super::fonts::vertical_metrics(face, run.size).0;
+    let ascent = super::fonts::vertical_metrics(&face, target_size).0;
     let item = super::fonts::TextBox {
         text: text.to_string(),
         rect: [x[0], baseline - ascent, x[0], 0.0],
-        font: face.clone(),
-        size: run.size,
+        font: face,
+        size: target_size,
         line_height: 1.2,
         color,
         opacity: 1.0,
